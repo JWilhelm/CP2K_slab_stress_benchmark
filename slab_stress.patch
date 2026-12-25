@@ -1,0 +1,400 @@
+diff --git a/src/pw/mt_util.F b/src/pw/mt_util.F
+index 5ec5b4f..119ff8a 100644
+--- a/src/pw/mt_util.F
++++ b/src/pw/mt_util.F
+@@ -35,55 +35,55 @@ MODULE mt_util
+                                                MT1D = 1102, &
+                                                MT0D = 1103
+ 
+-   PUBLIC :: MTin_create_screen_fn, mt2d_kernel_strain
++   PUBLIC :: MTin_create_screen_fn, slab_kernel_strain
+ CONTAINS
+ 
+ ! **************************************************************************************************
+-!> \brief MT2D Coulomb kernel and its affine strain derivative in the periodic plane.
+-!> \param g Cartesian reciprocal vector, transformed by the inverse transpose of the strain.
++!> \brief In-plane strain derivative of the Coulomb kernel of a slab (PSOLVER ANALYTIC or MT):
++!>
++!>        K(G) = 4 pi/G**2 (1 - q)
++!>
++!>        with q = (-1)**n_z exp(-G_parallel L/2) for ANALYTIC (n_z: Miller index) and
++!>             q = cos(G_z L/2) exp(-G_parallel L/2) for MT, z: direction normal to the slab.
++!>        Both are the same if the nonperiodic cell vector is parallel to z.
++!>        In-plane strain changes neither n_z, G_z nor L:
++!>
++!>        dK/dstrain_ab = 4 pi/G**2 G_a G_b (2 (1 - q)/G**2 - q L/(2 G_parallel))
++!>
++!> \param g Reciprocal vector.
+ !> \param special_dimension Cartesian direction normal to the slab.
+-!> \param slab_size Cell thickness in the nonperiodic direction, fixed for in-plane strain.
+-!> \param kernel Reciprocal Coulomb kernel, including the existing MT2D G=0 convention.
+-!> \param strain Kernel derivative with respect to in-plane affine strain.
++!> \param slab_size Cell thickness L in the nonperiodic direction, fixed for in-plane strain.
++!> \param kernel Coulomb kernel K(G) of the Poisson solver.
++!> \param strain dK/dstrain_ab, zero for the direction normal to the slab.
+ ! **************************************************************************************************
+-   SUBROUTINE mt2d_kernel_strain(g, special_dimension, slab_size, kernel, strain)
++   SUBROUTINE slab_kernel_strain(g, special_dimension, slab_size, kernel, strain)
+       REAL(KIND=dp), INTENT(IN)                          :: g(3)
+       INTEGER, INTENT(IN)                                :: special_dimension
+-      REAL(KIND=dp), INTENT(IN)                          :: slab_size
+-      REAL(KIND=dp), INTENT(OUT)                         :: kernel, strain(3, 3)
++      REAL(KIND=dp), INTENT(IN)                          :: slab_size, kernel
++      REAL(KIND=dp), INTENT(OUT)                         :: strain(3, 3)
+ 
+       INTEGER                                            :: alpha, beta
+-      REAL(KIND=dp)                                      :: f, g2, k, parallel(3), q, radius
++      REAL(KIND=dp)                                      :: g2, k, parallel(3), q
+ 
+       CPASSERT(special_dimension >= 1 .AND. special_dimension <= 3)
+       CPASSERT(slab_size > 0.0_dp)
+       strain = 0.0_dp
+-      g2 = SUM(g**2)
+-      IF (g2 == 0.0_dp) THEN
+-         ! This kernel is independent of in-plane strain. Its volume term is
+-         ! already included in the Hartree energy contribution to the virial.
+-         kernel = pi*slab_size**2/2.0_dp
+-         RETURN
+-      END IF
+       parallel = g
+       parallel(special_dimension) = 0.0_dp
+       k = NORM2(parallel)
+-      radius = slab_size/2.0_dp
+-      q = COS(g(special_dimension)*radius)*EXP(-k*radius)
+-      f = 1.0_dp - q
+-      kernel = fourpi/g2*f
+-      ! For k=0 the reciprocal vector is unchanged by every in-plane strain.
+-      ! This also avoids dividing by k at the even-normal modes where K=0.
++      ! For k=0 (also G=0) the reciprocal vector is unchanged by every in-plane strain.
+       IF (k == 0.0_dp) RETURN
++      g2 = SUM(g**2)
++      q = 1.0_dp - kernel*g2/fourpi
+       DO alpha = 1, 3
+          IF (alpha == special_dimension) CYCLE
+          DO beta = alpha, 3
+             IF (beta == special_dimension) CYCLE
+-            strain(alpha, beta) = fourpi/g2*g(alpha)*g(beta)*(2.0_dp*f/g2 - q*radius/k)
++            strain(alpha, beta) = g(alpha)*g(beta)/g2*(2.0_dp*kernel - fourpi*q*slab_size/(2.0_dp*k))
+             strain(beta, alpha) = strain(alpha, beta)
+          END DO
+       END DO
+-   END SUBROUTINE mt2d_kernel_strain
++   END SUBROUTINE slab_kernel_strain
+ 
+ ! **************************************************************************************************
+ !> \brief Initialize the Martyna && Tuckerman Poisson Solver
+diff --git a/src/pw/pw_poisson_methods.F b/src/pw/pw_poisson_methods.F
+index 240b40a..f10a010 100644
+--- a/src/pw/pw_poisson_methods.F
++++ b/src/pw/pw_poisson_methods.F
+@@ -20,7 +20,7 @@ MODULE pw_poisson_methods
+    USE mt_util,                         ONLY: MT0D,&
+                                               MT1D,&
+                                               MT2D,&
+-                                              mt2d_kernel_strain
++                                              slab_kernel_strain
+    USE ps_implicit_methods,             ONLY: implicit_poisson_solver_mixed,&
+                                               implicit_poisson_solver_mixed_periodic,&
+                                               implicit_poisson_solver_neumann,&
+@@ -92,8 +92,8 @@ MODULE pw_poisson_methods
+       #:endfor
+    END INTERFACE
+ 
+-   INTERFACE mt2d_hartree_stress
+-      MODULE PROCEDURE mt2d_hartree_stress_r3d_rs, mt2d_hartree_stress_c1d_gs
++   INTERFACE slab_hartree_stress
++      MODULE PROCEDURE slab_hartree_stress_r3d_rs, slab_hartree_stress_c1d_gs
+    END INTERFACE
+ 
+ CONTAINS
+@@ -519,7 +519,7 @@ CONTAINS
+          ELSE
+             CALL calc_stress_and_gradient_${kindd}$ (poisson_env, rhog, ehartree, h_stress=h_stress)
+          END IF
+-         CALL mt2d_hartree_stress(poisson_env, density, ehartree, h_stress, aux_density, greenfn)
++         CALL slab_hartree_stress(poisson_env, density, ehartree, h_stress, aux_density, greenfn)
+ 
+          CALL pw_pool%give_back_pw(rhog)
+          IF (PRESENT(aux_density)) THEN
+@@ -793,7 +793,7 @@ CONTAINS
+             ELSE
+                CALL calc_stress_and_gradient_${kindd}$ (poisson_env, rhog, ehartree, h_stress=h_stress)
+             END IF
+-            CALL mt2d_hartree_stress(poisson_env, density, ehartree, h_stress, aux_density, greenfn)
++            CALL slab_hartree_stress(poisson_env, density, ehartree, h_stress, aux_density, greenfn)
+ 
+             CALL pw_pool%give_back_pw(rhog)
+             IF (PRESENT(aux_density)) THEN
+@@ -1014,7 +1014,7 @@ CONTAINS
+             ELSE
+                CALL calc_stress_and_gradient_${kindg}$ (poisson_env, rhog, ehartree, h_stress=h_stress, dvhartree=dvhartree)
+             END IF
+-            CALL mt2d_hartree_stress(poisson_env, density, ehartree, h_stress, aux_density, greenfn)
++            CALL slab_hartree_stress(poisson_env, density, ehartree, h_stress, aux_density, greenfn)
+ 
+             CALL pw_pool%give_back_pw(rhog)
+             IF (PRESENT(aux_density)) THEN
+@@ -1290,7 +1290,7 @@ CONTAINS
+                ELSE
+                   CALL calc_stress_and_gradient_${kindg}$ (poisson_env, rhog, ehartree, h_stress=h_stress, dvhartree=dvhartree)
+                END IF
+-               CALL mt2d_hartree_stress(poisson_env, density, ehartree, h_stress, aux_density, greenfn)
++               CALL slab_hartree_stress(poisson_env, density, ehartree, h_stress, aux_density, greenfn)
+ 
+                CALL pw_pool%give_back_pw(rhog)
+                IF (PRESENT(aux_density)) THEN
+@@ -1306,7 +1306,8 @@ CONTAINS
+ 
+    #:for kind in ["r3d_rs", "c1d_gs"]
+ ! **************************************************************************************************
+-!> \brief Contract the MT2D kernel strain derivative against the original reciprocal densities.
++!> \brief Hartree stress of a slab (PSOLVER ANALYTIC or MT): contract the strain derivative of the
++!>        slab Coulomb kernel with the original reciprocal densities.
+ !> \param poisson_env Poisson environment.
+ !> \param density Original charge density before multiplication by the Coulomb kernel.
+ !> \param ehartree Hartree energy, supplying the existing plane-wave volume contribution.
+@@ -1314,7 +1315,7 @@ CONTAINS
+ !> \param aux_density Optional second density for the bilinear Hartree energy.
+ !> \param greenfn Optional custom kernel, whose strain dependence is unavailable.
+ ! **************************************************************************************************
+-      SUBROUTINE mt2d_hartree_stress_${kind}$ (poisson_env, density, ehartree, h_stress, aux_density, greenfn)
++      SUBROUTINE slab_hartree_stress_${kind}$ (poisson_env, density, ehartree, h_stress, aux_density, greenfn)
+          TYPE(pw_poisson_type), INTENT(IN)                  :: poisson_env
+          TYPE(pw_${kind}$_type), INTENT(IN)                 :: density
+          REAL(KIND=dp), INTENT(IN), OPTIONAL                :: ehartree
+@@ -1323,30 +1324,31 @@ CONTAINS
+          TYPE(pw_c1d_gs_type), INTENT(IN), OPTIONAL         :: greenfn
+ 
+          INTEGER                                            :: alpha, beta, ig, iz
+-         REAL(KIND=dp)                                      :: energy, kernel, strain(3, 3), &
+-                                                               tolerance
++         REAL(KIND=dp)                                      :: energy, strain(3, 3), tolerance
+          TYPE(pw_c1d_gs_type)                               :: rho_aux_g, rho_g, weighted_g
+          TYPE(pw_grid_type), POINTER                        :: grid
+          TYPE(pw_pool_type), POINTER                        :: pool
+ 
+          IF (.NOT. PRESENT(h_stress)) RETURN
+          IF (poisson_env%used_grid /= use_gs_grid) RETURN
+-         IF (poisson_env%green_fft%method /= MT2D) RETURN
++         IF (poisson_env%green_fft%method /= ANALYTIC2D .AND. poisson_env%green_fft%method /= MT2D) RETURN
+          IF (PRESENT(greenfn)) THEN
+-            CPABORT("MT2D stress for a custom Green function is not implemented")
++            CPABORT("Slab stress for a custom Green function is not implemented")
+          END IF
+          iz = poisson_env%green_fft%special_dimension
+          CPASSERT(iz >= 1 .AND. iz <= 3)
+-         ! The existing MT2D kernel uses a Cartesian slab normal. Permit shear
+-         ! within the periodic plane, but not mixing the vacuum axis with it.
+-         tolerance = 64.0_dp*EPSILON(1.0_dp)*MAXVAL(ABS(poisson_env%cell_hmat))
+-         DO alpha = 1, 3
+-            IF (alpha == iz) CYCLE
+-            IF (ABS(poisson_env%cell_hmat(alpha, iz)) > tolerance .OR. &
+-                ABS(poisson_env%cell_hmat(iz, alpha)) > tolerance) THEN
+-               CPABORT("MT2D stress requires a Cartesian slab normal")
+-            END IF
+-         END DO
++         IF (poisson_env%green_fft%method == MT2D) THEN
++            ! The existing MT2D kernel uses a Cartesian slab normal. Permit shear
++            ! within the periodic plane, but not mixing the vacuum axis with it.
++            tolerance = 64.0_dp*EPSILON(1.0_dp)*MAXVAL(ABS(poisson_env%cell_hmat))
++            DO alpha = 1, 3
++               IF (alpha == iz) CYCLE
++               IF (ABS(poisson_env%cell_hmat(alpha, iz)) > tolerance .OR. &
++                   ABS(poisson_env%cell_hmat(iz, alpha)) > tolerance) THEN
++                  CPABORT("MT2D stress requires a Cartesian slab normal")
++               END IF
++            END DO
++         END IF
+          pool => poisson_env%pw_pools(poisson_env%pw_level)%pool
+          CALL pool%create_pw(rho_g)
+          CALL pool%create_pw(weighted_g)
+@@ -1381,12 +1383,14 @@ CONTAINS
+             DO beta = alpha, 3
+                IF (beta == iz) CYCLE
+                ! The Maxwell K**2 identity holds for K=4*pi/G**2.
+-               ! For MT2D use -1/2 rho_aux* rho dK/dstrain instead. The PW
++               ! The slab kernel has an extra factor that also depends on the strain:
++               ! use -1/2 rho_aux* rho dK/dstrain instead. The PW
+                ! integral supplies volume, reciprocal multiplicity and MPI sum.
+ !$OMP PARALLEL DO IF(grid%ngpts_cut_local >= 8192) DEFAULT(NONE) SCHEDULE(STATIC) &
+-!$OMP SHARED(grid,iz,poisson_env,weighted_g,rho_g,alpha,beta) PRIVATE(kernel,strain)
++!$OMP SHARED(grid,iz,poisson_env,weighted_g,rho_g,alpha,beta) PRIVATE(strain)
+                DO ig = 1, grid%ngpts_cut_local
+-                  CALL mt2d_kernel_strain(grid%g(:, ig), iz, poisson_env%green_fft%slab_size, kernel, strain)
++                  CALL slab_kernel_strain(grid%g(:, ig), iz, poisson_env%green_fft%slab_size, &
++                                          REAL(poisson_env%green_fft%influence_fn%array(ig), KIND=dp), strain)
+                   weighted_g%array(ig) = rho_g%array(ig)*strain(alpha, beta)
+                END DO
+ !$OMP END PARALLEL DO
+@@ -1403,7 +1407,7 @@ CONTAINS
+          CALL pool%give_back_pw(rho_g)
+          CALL pool%give_back_pw(weighted_g)
+          IF (PRESENT(aux_density)) CALL pool%give_back_pw(rho_aux_g)
+-      END SUBROUTINE mt2d_hartree_stress_${kind}$
++      END SUBROUTINE slab_hartree_stress_${kind}$
+    #:endfor
+ 
+ ! **************************************************************************************************
+@@ -1448,8 +1452,9 @@ CONTAINS
+ 
+          calculate_stress = PRESENT(h_stress)
+          IF (calculate_stress .AND. poisson_env%used_grid == use_gs_grid) THEN
+-            ! MT2D uses the strain derivative of its kernel, not the Maxwell stress.
+-            calculate_stress = poisson_env%green_fft%method /= MT2D
++            ! Slabs use the strain derivative of their kernel, not the Maxwell stress.
++            calculate_stress = poisson_env%green_fft%method /= ANALYTIC2D .AND. &
++                               poisson_env%green_fft%method /= MT2D
+          END IF
+          IF (.NOT. (calculate_stress .OR. PRESENT(dvhartree))) RETURN
+ 
+@@ -1506,12 +1511,6 @@ CONTAINS
+                SELECT CASE (poisson_env%green_fft%method)
+                CASE (PERIODIC3D, PS_IMPLICIT)
+                   ! Do Nothing
+-               CASE (ANALYTIC2D, MT2D)
+-                  ! Zero the 1 non-periodic component. Only the periodic-subspace
+-                  ! stress components are defined for 2D systems.
+-                  alpha = poisson_env%green_fft%special_dimension
+-                  h_stress(:, alpha) = 0.0_dp
+-                  h_stress(alpha, :) = 0.0_dp
+                CASE (ANALYTIC1D, MT1D)
+                   ! Zero the 2 non-periodic components
+                   DO alpha = 1, 3
+diff --git a/src/pw/pw_unittest.F b/src/pw/pw_unittest.F
+index cd01134..6b4cdba 100644
+--- a/src/pw/pw_unittest.F
++++ b/src/pw/pw_unittest.F
+@@ -23,7 +23,7 @@ PROGRAM pw_unittest
+                                               mp_comm_type,&
+                                               mp_comm_world,&
+                                               mp_para_env_type
+-   USE mt_util,                         ONLY: mt2d_kernel_strain
++   USE mt_util,                         ONLY: slab_kernel_strain
+    USE offload_api,                     ONLY: offload_get_device_count,&
+                                               offload_set_chosen_device
+    USE pw_copy_all,                     ONLY: pw_copy_match
+@@ -628,12 +628,11 @@ CONTAINS
+ 
+       INTEGER                                            :: alpha, beta, ip, iz, jp, miller(3), &
+                                                             mode, modes(3, 5), sign_step
+-      REAL(dp)                                           :: derivative, g(3), h_inv(3, 3), kernel, &
++      REAL(dp)                                           :: derivative, g(3), h_inv(3, 3), &
+                                                             lengths(3), shifted_g(3), &
+                                                             shifted_kernel(4), strain(3, 3)
+ 
+-      ! Rotate the Cartesian vacuum axis. A shear within the periodic plane is
+-      ! permitted; only normal/periodic mixing is excluded by the MT2D kernel.
++      ! Rotate the Cartesian vacuum axis, with a shear within the periodic plane.
+       DO iz = 1, 3
+          ip = MOD(iz, 3) + 1
+          jp = MOD(iz + 1, 3) + 1
+@@ -652,8 +651,7 @@ CONTAINS
+          DO mode = 1, SIZE(modes, 2)
+             miller = modes(:, mode)
+             g = 2.0_dp*pi*MATMUL(TRANSPOSE(h_inv), REAL(miller, dp))
+-            CALL mt2d_kernel_strain(g, iz, lengths(iz), kernel, strain)
+-            CALL check_error(kernel, mt2d_kernel_reference(g, iz, lengths(iz)), 3.e-14_dp)
++            CALL slab_kernel_strain(g, iz, lengths(iz), mt2d_kernel_reference(g, iz, lengths(iz)), strain)
+             CALL check_error(MAXVAL(ABS(strain(iz, :))), 0.0_dp, 0.0_dp)
+             CALL check_error(MAXVAL(ABS(strain(:, iz))), 0.0_dp, 0.0_dp)
+             IF (mode <= 3) CALL check_error(MAXVAL(ABS(strain)), 0.0_dp, 0.0_dp)
+diff --git a/src/start/input_cp2k.F b/src/start/input_cp2k.F
+index 760ef89..428f7d2 100644
+--- a/src/start/input_cp2k.F
++++ b/src/start/input_cp2k.F
+@@ -336,7 +336,9 @@ CONTAINS
+       CALL keyword_release(keyword)
+ 
+       CALL keyword_create(keyword, __LOCATION__, name="DX", &
+-                          description="Increment for the calculation of the numerical derivatives", &
++                          description="Step of the numerical derivatives in bohr. Exception: for the stress tensor "// &
++                          "of slabs (two periodic directions) with GPW, GAPW and their variants DX is a "// &
++                          "strain, which has no unit: 0.01 changes the length of the cell by 1 %.", &
+                           usage="DX {REAL}", default_r_val=0.001_dp)
+       CALL section_add_keyword(section, keyword)
+       CALL keyword_release(keyword)
+diff --git a/tests/QS/regtest-stress-analytical-2d/HF_lda_wide_cell.inp b/tests/QS/regtest-stress-analytical-2d/HF_lda_wide_cell.inp
+new file mode 100644
+index 0000000..88fc3d7
+--- /dev/null
++++ b/tests/QS/regtest-stress-analytical-2d/HF_lda_wide_cell.inp
+@@ -0,0 +1,69 @@
++&GLOBAL
++  PRINT_LEVEL LOW
++  PROJECT HF
++  RUN_TYPE ENERGY_FORCE
++&END GLOBAL
++
++&FORCE_EVAL
++  METHOD Quickstep
++  STRESS_TENSOR ANALYTICAL
++  &DFT
++    BASIS_SET_FILE_NAME BASIS_MOLOPT
++    CHARGE 0
++    MULTIPLICITY 1
++    POTENTIAL_FILE_NAME POTENTIAL
++    &MGRID
++      CUTOFF 200
++      REL_CUTOFF 30
++    &END MGRID
++    &POISSON
++      PERIODIC XY
++      PSOLVER ANALYTIC
++    &END POISSON
++    &QS
++      EPS_DEFAULT 1.0E-12
++    &END QS
++    &SCF
++      EPS_SCF 1.0E-08
++      MAX_SCF 60
++      &DIAGONALIZATION
++        ALGORITHM STANDARD
++      &END DIAGONALIZATION
++      &MIXING
++        ALPHA 0.4
++        METHOD BROYDEN_MIXING
++        NBROYDEN 8
++      &END MIXING
++      &PRINT
++        &RESTART OFF
++        &END RESTART
++      &END PRINT
++    &END SCF
++    &XC
++      &XC_FUNCTIONAL PADE
++      &END XC_FUNCTIONAL
++    &END XC
++  &END DFT
++  &PRINT
++    &STRESS_TENSOR ON
++    &END STRESS_TENSOR
++  &END PRINT
++  &SUBSYS
++    &CELL
++      ABC 8.0 8.0 5.0
++      PERIODIC XY
++    &END CELL
++    &COORD
++      F 0.10 0.00 2.40
++      H 0.80 0.55 2.70
++    &END COORD
++    &KIND F
++      BASIS_SET SZV-MOLOPT-SR-GTH
++      POTENTIAL GTH-PADE
++    &END KIND
++    &KIND H
++      BASIS_SET SZV-MOLOPT-SR-GTH
++      POTENTIAL GTH-PADE
++    &END KIND
++  &END SUBSYS
++&END FORCE_EVAL
+diff --git a/tests/QS/regtest-stress-analytical-2d/TEST_FILES.toml b/tests/QS/regtest-stress-analytical-2d/TEST_FILES.toml
+index 5bf052b..cd6bf5a 100644
+--- a/tests/QS/regtest-stress-analytical-2d/TEST_FILES.toml
++++ b/tests/QS/regtest-stress-analytical-2d/TEST_FILES.toml
+@@ -6,4 +6,5 @@
+ "C_pbe_MT.inp"           = [{matcher = "DEBUG_periodic_stress_sum", tol = 5.0E-02, ref = 8.51148607000E-04}]
+ "C_pbe_uks_analytic.inp" = [{matcher = "DEBUG_periodic_stress_sum", tol = 5.0E-02, ref = 8.53480579000E-04}]
+ "C_pbe_uks_MT.inp"       = [{matcher = "DEBUG_periodic_stress_sum", tol = 5.0E-02, ref = 8.51145028000E-04}]
++"HF_lda_wide_cell.inp"   = [{matcher = "M031", tol = 1.0E-06, ref = 4597.14050259}]
+ #EOF
